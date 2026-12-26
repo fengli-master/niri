@@ -1,5 +1,6 @@
 use core::f64;
 use std::rc::Rc;
+use std::time::Duration;
 
 use niri_config::utils::MergeWith as _;
 use niri_config::{Color, CornerRadius, GradientInterpolation};
@@ -93,6 +94,13 @@ pub struct Tile<W: LayoutElement> {
     /// The animation of a tile visually moving vertically.
     move_y_animation: Option<MoveAnimation>,
 
+    /// Vertical offset held until the window commits its pending animated resize.
+    ///
+    /// When the working area changes (say, a bar hides), the tile's position changes right away,
+    /// but its size only changes once the window commits in response. This offset keeps the tile
+    /// visually in place in the meantime, so that the move and the resize animate together.
+    held_move_y: Option<HeldMove>,
+
     /// The animation of the tile's opacity.
     pub(super) alpha_animation: Option<AlphaAnimation>,
 
@@ -156,6 +164,15 @@ struct ResizeAnimation {
     expanded_progress: Option<Animation>,
 }
 
+/// How long a held move waits for the window to commit before animating on its own.
+const HELD_MOVE_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug)]
+struct HeldMove {
+    offset: f64,
+    deadline: Duration,
+}
+
 #[derive(Debug)]
 struct MoveAnimation {
     anim: Animation,
@@ -204,6 +221,7 @@ impl<W: LayoutElement> Tile<W> {
             resize_animation: None,
             move_x_animation: None,
             move_y_animation: None,
+            held_move_y: None,
             alpha_animation: None,
             interactive_move_offset: Point::from((0., 0.)),
             unmap_snapshot: None,
@@ -382,6 +400,17 @@ impl<W: LayoutElement> Tile<W> {
             } else {
                 self.resize_animation = None;
             }
+
+            // This is the commit that the held move was waiting for. Move together with the
+            // resize, or jump together with it if it was too small to animate.
+            if let Some(held) = self.held_move_y.take() {
+                if self.resize_animation.is_some() {
+                    self.animate_move_y_from_with_config(
+                        held.offset,
+                        self.options.animations.window_resize.anim,
+                    );
+                }
+            }
         }
 
         let round_max1 = |logical| round_logical_in_physical_max1(self.scale, logical);
@@ -434,6 +463,15 @@ impl<W: LayoutElement> Tile<W> {
             }
         }
 
+        // The window didn't commit in time; don't keep the tile out of place.
+        if let Some(held) = &self.held_move_y {
+            if self.clock.now() >= held.deadline {
+                let offset = held.offset;
+                self.held_move_y = None;
+                self.animate_move_y_from(offset);
+            }
+        }
+
         if let Some(alpha) = &mut self.alpha_animation {
             if !alpha.hold_after_done && alpha.anim.is_done() {
                 self.alpha_animation = None;
@@ -450,6 +488,7 @@ impl<W: LayoutElement> Tile<W> {
             || self.resize_animation.is_some()
             || self.move_x_animation.is_some()
             || self.move_y_animation.is_some()
+            || self.held_move_y.is_some()
             || self
                 .alpha_animation
                 .as_ref()
@@ -552,6 +591,9 @@ impl<W: LayoutElement> Tile<W> {
         if let Some(move_) = &self.move_y_animation {
             offset.y += move_.from * move_.anim.value();
         }
+        if let Some(held) = &self.held_move_y {
+            offset.y += held.offset;
+        }
 
         offset += self.interactive_move_offset;
 
@@ -601,7 +643,9 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn animate_move_y_from_with_config(&mut self, from: f64, config: niri_config::Animation) {
-        let current_offset = self.render_offset().y;
+        // A held move stays in effect on top of the animation.
+        let held_offset = self.held_move_y.as_ref().map_or(0., |held| held.offset);
+        let current_offset = self.render_offset().y - held_offset;
 
         // Preserve the previous config if ongoing.
         let anim = self.move_y_animation.take().map(|move_| move_.anim);
@@ -626,9 +670,24 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
+    /// Keeps the tile visually offset by `offset` until its window commits the pending animated
+    /// resize, then animates the offset away together with the resize.
+    pub fn hold_move_y_until_resize(&mut self, offset: f64) {
+        let offset = offset + self.held_move_y.take().map_or(0., |held| held.offset);
+        if offset == 0. {
+            return;
+        }
+
+        self.held_move_y = Some(HeldMove {
+            offset,
+            deadline: self.clock.now() + HELD_MOVE_TIMEOUT,
+        });
+    }
+
     pub fn stop_move_animations(&mut self) {
         self.move_x_animation = None;
         self.move_y_animation = None;
+        self.held_move_y = None;
     }
 
     pub fn animate_alpha(&mut self, from: f64, to: f64, config: niri_config::Animation) {

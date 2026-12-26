@@ -4013,10 +4013,13 @@ impl<W: LayoutElement> Column<W> {
     ) {
         let mut update_sizes = false;
 
-        if self.view_size != view_size
-            || self.working_area != working_area
-            || self.parent_area != parent_area
-        {
+        // Animate when only the areas changed, for example when a layer-shell bar appeared or
+        // went away. Output size and scale changes should keep applying instantly.
+        let areas_changed = self.working_area != working_area || self.parent_area != parent_area;
+        let animate = areas_changed && self.view_size == view_size && self.scale == scale;
+        let prev_origin = self.tiles_origin();
+
+        if self.view_size != view_size || areas_changed {
             update_sizes = true;
         }
 
@@ -4058,7 +4061,29 @@ impl<W: LayoutElement> Column<W> {
         self.scale = scale;
         self.options = options;
 
-        if update_sizes {
+        if update_sizes && animate {
+            let prev_requested: Vec<_> = self
+                .tiles
+                .iter()
+                .map(|tile| tile.window().requested_size())
+                .collect();
+
+            self.update_tile_sizes(true);
+
+            // The tiles origin moves right away (think a top bar hiding), while the tiles will
+            // resize only when their windows commit. Hold the tiles in place until then.
+            let origin_delta = prev_origin - self.tiles_origin();
+            if origin_delta.y != 0. {
+                for (tile, prev_requested) in zip(&mut self.tiles, prev_requested) {
+                    if tile.window().requested_size() != prev_requested {
+                        tile.hold_move_y_until_resize(origin_delta.y);
+                    } else {
+                        // This window won't resize, so there's no commit to wait for.
+                        tile.animate_move_y_from(origin_delta.y);
+                    }
+                }
+            }
+        } else if update_sizes {
             self.update_tile_sizes(false);
         }
     }
