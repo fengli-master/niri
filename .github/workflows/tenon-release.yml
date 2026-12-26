@@ -1,0 +1,59 @@
+name: Build tenon Arch package
+
+on:
+  push:
+    tags:
+      - 'tenon-v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-pkg:
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Update system and install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            cairo clang git glib2 glibc libdisplay-info libgcc libinput \
+            libpipewire libxkbcommon mesa pango pixman rust seatd systemd-libs \
+            xdg-desktop-portal-gtk
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          show-progress: false
+
+      - name: Build .pkg.tar.zst with makepkg
+        run: |
+          git config --system --add safe.directory '*'
+          useradd -m builder
+          mkdir -p /build
+          cp packaging/PKGBUILD /build/PKGBUILD
+          chown -R builder:builder /build
+          su - builder -c "cd /build && TENON_SOURCE='git+file://${GITHUB_WORKSPACE}#commit=${GITHUB_SHA}' makepkg --noconfirm --nocheck"
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          cp /build/tenon-*.pkg.tar.zst "${GITHUB_WORKSPACE}/dist/"
+          ls -lh "${GITHUB_WORKSPACE}/dist/"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tenon-arch-pkg
+          path: dist/tenon-*.pkg.tar.zst
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/tenon-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/tenon-*.pkg.tar.zst
+          fail_on_unmatched_files: true
+          generate_release_notes: false
