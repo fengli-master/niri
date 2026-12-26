@@ -2063,7 +2063,14 @@ impl<W: LayoutElement> Workspace<W> {
 }
 
 pub(super) fn compute_working_area(output: &Output) -> Rectangle<f64, Logical> {
-    layer_map_for_output(output).non_exclusive_zone().to_f64()
+    let mut area = layer_map_for_output(output).non_exclusive_zone().to_f64();
+
+    // The built-in bar takes its space from the top.
+    let bar = crate::ui::bar::reserved_height().min(area.size.h);
+    area.loc.y += bar;
+    area.size.h -= bar;
+
+    area
 }
 
 fn compute_workspace_shadow_config(

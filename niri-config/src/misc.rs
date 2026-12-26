@@ -152,6 +152,87 @@ impl MergeWith<OverviewPart> for Overview {
     }
 }
 
+/// Built-in status bar: window dots, clock, volume, Wi-Fi and battery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    /// The bar is drawn only when the config has a `bar {}` section without `off`.
+    pub off: bool,
+    /// Whether some `bar {}` section said `off`; that wins over the other sections.
+    pub explicit_off: bool,
+    /// Start with the bar hidden, until the `toggle-bar` action shows it.
+    pub hide_at_startup: bool,
+    pub height: u16,
+    pub font: String,
+    pub background_color: Color,
+    pub text_color: Color,
+    pub muted_color: Color,
+    pub accent_color: Color,
+    pub urgent_color: Color,
+    pub warning_color: Color,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self {
+            off: true,
+            explicit_off: false,
+            hide_at_startup: false,
+            height: 28,
+            font: String::from("sans Bold 14px"),
+            background_color: Color::from_rgba8_unpremul(0x2e, 0x34, 0x40, 0xff),
+            text_color: Color::from_rgba8_unpremul(0xd8, 0xde, 0xe9, 0xff),
+            muted_color: Color::from_rgba8_unpremul(0x7b, 0x88, 0xa1, 0xff),
+            accent_color: Color::from_rgba8_unpremul(0x81, 0xa1, 0xc1, 0xff),
+            urgent_color: Color::from_rgba8_unpremul(0xbf, 0x61, 0x6a, 0xff),
+            warning_color: Color::from_rgba8_unpremul(0xeb, 0xcb, 0x8b, 0xff),
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Clone, PartialEq)]
+pub struct BarPart {
+    #[knuffel(child)]
+    pub off: bool,
+    #[knuffel(child)]
+    pub hide_at_startup: bool,
+    #[knuffel(child, unwrap(argument))]
+    pub height: Option<u16>,
+    #[knuffel(child, unwrap(argument))]
+    pub font: Option<String>,
+    #[knuffel(child)]
+    pub background_color: Option<Color>,
+    #[knuffel(child)]
+    pub text_color: Option<Color>,
+    #[knuffel(child)]
+    pub muted_color: Option<Color>,
+    #[knuffel(child)]
+    pub accent_color: Option<Color>,
+    #[knuffel(child)]
+    pub urgent_color: Option<Color>,
+    #[knuffel(child)]
+    pub warning_color: Option<Color>,
+}
+
+impl MergeWith<BarPart> for Bar {
+    fn merge_with(&mut self, part: &BarPart) {
+        self.explicit_off |= part.off;
+        self.off = self.explicit_off;
+        self.hide_at_startup |= part.hide_at_startup;
+
+        merge_clone!(
+            (self, part),
+            height,
+            font,
+            background_color,
+            text_color,
+            muted_color,
+            accent_color,
+            urgent_color,
+            warning_color,
+        );
+    }
+}
+
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq, Eq)]
 pub struct Environment(#[knuffel(children)] pub Vec<EnvironmentVariable>);
 

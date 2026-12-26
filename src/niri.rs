@@ -165,6 +165,7 @@ use crate::render_helpers::{
 };
 #[cfg(feature = "xdp-gnome-screencast")]
 use crate::screencasting::Screencasting;
+use crate::ui::bar::{Bar, Dot};
 use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
@@ -386,6 +387,7 @@ pub struct Niri {
 
     pub screenshot_ui: ScreenshotUi,
     pub config_error_notification: ConfigErrorNotification,
+    pub bar: Bar,
     pub hotkey_overlay: HotkeyOverlay,
     pub exit_confirm_dialog: ExitConfirmDialog,
 
@@ -1657,6 +1659,9 @@ impl State {
             self.reload_output_config();
         }
 
+        // The bar may have been turned on or off, or changed its height.
+        self.niri.update_bar_reserved_height();
+
         if window_rules_changed {
             self.niri.recompute_window_rules();
         }
@@ -2411,6 +2416,16 @@ impl Niri {
         let config_error_notification =
             ConfigErrorNotification::new(animation_clock.clone(), config.clone());
 
+        let (bar, bar_status_rx) = Bar::new(animation_clock.clone(), config.clone());
+        event_loop
+            .insert_source(bar_status_rx, |event, _, state| {
+                if let calloop::channel::Event::Msg(status) = event {
+                    state.niri.bar.set_status(status);
+                    state.niri.queue_redraw_all();
+                }
+            })
+            .unwrap();
+
         let mut hotkey_overlay = HotkeyOverlay::new(config.clone(), mod_key);
         if !config_.hotkey_overlay.skip_at_startup {
             hotkey_overlay.show();
@@ -2597,6 +2612,7 @@ impl Niri {
 
             screenshot_ui,
             config_error_notification,
+            bar,
             hotkey_overlay,
             exit_confirm_dialog,
 
@@ -4049,11 +4065,46 @@ impl Niri {
         }
     }
 
+    /// Applies a change in the space that the built-in bar reserves, if any.
+    pub fn update_bar_reserved_height(&mut self) {
+        if !self.bar.sync_reserved_height() {
+            return;
+        }
+
+        let outputs: Vec<_> = self.global_space.outputs().cloned().collect();
+        for output in outputs {
+            self.layout.update_output_size(&output);
+        }
+        self.queue_redraw_all();
+    }
+
+    pub fn toggle_bar(&mut self) {
+        self.bar.toggle();
+
+        let outputs: Vec<_> = self.global_space.outputs().cloned().collect();
+        for output in outputs {
+            self.layout.update_output_size(&output);
+        }
+        self.queue_redraw_all();
+    }
+
     pub fn advance_animations(&mut self) {
         let _span = tracy_client::span!("Niri::advance_animations");
 
         self.layout.advance_animations();
         self.config_error_notification.advance_animations();
+        if self.bar.is_waiting_to_hide() {
+            // Windows are ready once one of them started its resize animation, or right away if
+            // there are none to wait for.
+            let mut tiles = self.layout.workspaces().flat_map(|(_, _, ws)| ws.tiles());
+            let mut any = false;
+            let resizing = tiles.any(|tile| {
+                any = true;
+                tile.resize_animation().is_some()
+            });
+            self.bar.advance_pending_hide(resizing || !any);
+        }
+        self.bar.advance_animations();
         self.exit_confirm_dialog.advance_animations();
         self.screenshot_ui.advance_animations();
         self.window_mru_ui.advance_animations();
@@ -4369,6 +4420,8 @@ impl Niri {
             push_popups_from_layer!(Layer::Top);
             push_normal_from_layer!(Layer::Top);
 
+            // No bar here: the fullscreen window covers it.
+
             push_popups_from_layer!(Layer::Bottom);
             push_popups_from_layer!(Layer::Background);
             push_normal_from_layer!(Layer::Bottom);
@@ -4403,6 +4456,27 @@ impl Niri {
                 let xray_pos = XrayPos::new(geo.loc, zoom);
                 push_popups_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
                 push_popups_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
+
+                // The built-in bar belongs to the workspace and goes above its windows, unless
+                // they are fullscreen.
+                if !ws.render_above_top_layer() {
+                    let active = ws.active_window().map(|mapped| mapped.id());
+                    let dots = ws
+                        .windows()
+                        .map(|mapped| {
+                            if mapped.is_urgent() {
+                                Dot::Urgent
+                            } else if Some(mapped.id()) == active {
+                                Dot::Active
+                            } else {
+                                Dot::Normal
+                            }
+                        })
+                        .collect();
+                    if let Some(elem) = self.bar.render(ctx.renderer, output, dots) {
+                        process!(geo)(elem);
+                    }
+                }
             }
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
@@ -4598,6 +4672,7 @@ impl Niri {
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=
                 self.config_error_notification.are_animations_ongoing();
+            state.unfinished_animations_remain |= self.bar.are_animations_ongoing();
             state.unfinished_animations_remain |= self.exit_confirm_dialog.are_animations_ongoing();
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
@@ -6516,6 +6591,9 @@ niri_render_elements! {
         >>>,
         RelocatedColor = CropRenderElement<RelocateRenderElement<RescaleRenderElement<
             SolidColorRenderElement
+        >>>,
+        RelocatedTexture = CropRenderElement<RelocateRenderElement<RescaleRenderElement<
+            PrimaryGpuTextureRenderElement
         >>>,
         Pointer = PointerRenderElements<R>,
         Wayland = WaylandSurfaceRenderElement<R>,
